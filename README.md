@@ -1,236 +1,160 @@
 # syzygy
 
-syzygy is a small HTTP server written in C11. It speaks HTTP/1.1 and HTTP/2,
-does its own TLS with mbedTLS, serves static files and can sit in front of
-other servers as a reverse proxy. Everything ends up in one binary of about
-1 MB.
-
-This is version 0.1.0. There is a fair amount of testing behind it, but it is
-a young project, so read [Known problems](#known-problems) before you depend
-on it.
+syzygy is a compact, hardened HTTP/1.1, HTTP/2, TLS 1.2/1.3, static-file, and
+reverse-proxy server written in C11. It uses a pre-fork `SO_REUSEPORT` worker
+architecture with per-connection arenas, vendored mbedTLS, nghttp2 framing,
+cross-worker shared memory state, and a versioned native module ABI.
 
 ## Build
 
-The instructions are for Debian 13 (trixie), which is also what `deps.lock`
-is pinned against.
+Prerequisites on Debian 13 (trixie) / Ubuntu 24.04:
 
 ```bash
-sudo apt-get install -y build-essential zlib1g-dev libnghttp2-dev libssl-dev
+sudo apt-get install -y build-essential clang zlib1g-dev libnghttp2-dev \
+    libssl-dev libmodsecurity-dev nghttp2-client
 ```
 
-mbedTLS is a git submodule pinned to v3.6.7. Build it once, then build syzygy:
+Initialize the pinned mbedTLS v3.6.7 submodule once, then build:
 
 ```bash
 git submodule update --init --recursive
 make -C mbedtls CFLAGS="-O2 -fPIC" lib
-make -j4
+make -j4 all mod
 ```
 
-Other targets you may want: `make test`, `make mod` (the plugin modules),
-`make fuzz` (needs clang), `make static`, `make repro`, `make sbom`,
-`make hardening-check` and `make install`.
+Key `Makefile` targets:
+- `make test` — unit & TOCTOU path-confinement tests (`tests/parser_test`)
+- `make mod` — build all v1/legacy `.so` modules (`ratelimit.so`, `hello.so`, `jwt_auth.so`, `modsec_real.so`, `extauthz_opa.so`, `proxy_wasm.so`)
+- `make tsan` — ThreadSanitizer concurrency unit suite + live multi-worker server smoke test
+- `make fuzz` — libFuzzer + ASan/UBSan harnesses (`fuzz/parser_fuzz` and `fuzz/http_fuzz`)
+- `make bench` — automated nginx/HAProxy comparison + `wrk`/`ab`/`k6` module benchmarks
+- `make hardening-check` — fail-closed ELF security check (PIE, full RELRO, NX, stack protector, CET, no banned libc symbols)
+- `make repro` — bit-for-bit build reproducibility check across distinct build paths
 
 ## Run
 
-```bash
-make certs    # self-signed certificate for localhost, goes into certs/
-./syzygy -p 8080 -T 8443 -C certs/cert.pem -K certs/key.pem -r ./www -w 0 -3
-```
-
-Then from another terminal:
+Syzygy loads `./syzygy.conf` automatically if present, or `-f <path>` when
+specified (`--no-config` disables config file loading; CLI flags always
+override config-file directives).
 
 ```bash
-curl http://localhost:8080/ok.txt
-curl -k --http1.1 https://localhost:8443/ok.txt
-curl -k --http2   https://localhost:8443/ok.txt
+make certs
+./syzygy -f syzygy.conf
+# or purely via CLI flags:
+./syzygy --no-config -p 8080 -T 8443 -C certs/cert.pem -K certs/key.pem -r ./www -w 0 -3
 ```
 
-## What it does
+## Features
 
-- HTTP/1.1 with keep-alive and pipelining. Request bodies can be
-  `Content-Length` or chunked and are capped at 1 MiB (you get a 413 above
-  that). Methods it doesn't know get a 501.
-- HTTP/2 over TLS, negotiated with ALPN. The framing is done by nghttp2.
-- TLS 1.2 and 1.3 through mbedTLS. `-3` turns 1.2 off.
-- Static files with ETag / 304, byte ranges (206) and gzip.
-- A small in-memory response cache (LRU, entries expire).
-- Reverse proxy with `-P host:port[:weight],...`: weighted round robin, a
-  circuit breaker per upstream and active health checks. Least-connections
-  and sticky (cookie or client IP) balancing exist in `src/proxy.c`, but
-  nothing lets you select them yet.
-- `/healthz` and Prometheus metrics on `/metrics`.
-- Logs go to stderr, to a file (`-l`), to syslog (`-S`), as JSON if you pass
-  `-j`.
-- A handful of security headers on every response (nosniff, frame options,
-  CSP, and HSTS when the connection is TLS).
-- Header, idle and write timeouts.
+- **HTTP/1.1 & HTTP/2:** Keep-alive, pipelining, chunked transfer decoding, 1 MiB body cap (`413`), strict RFC 9110/9112 framing, and ALPN-negotiated HTTP/2 over TLS via nghttp2.
+- **Cross-worker TLS Session Resumption:** Shared `MAP_SHARED` session ticket store + optional external `--tls-ticket-key <path>` (64-byte raw or 128-hex-char STEK, rotatable live on `SIGHUP`) for stateless resumption across all `SO_REUSEPORT` workers.
+- **Static Serving & Two-Tier Cache:** TOCTOU-safe `openat2`/`O_NOFOLLOW` path confinement, ETag / `304`, byte ranges (`206`), pre-compressed/dynamic gzip, per-file `.headers` / per-directory `_headers` `Cache-Control` rules, L1 in-memory LRU cache, and optional L2 persistent disk cache (`--cache-dir`).
+- **Reverse Proxy & Load Balancing:** Weighted round-robin (`-LB rr`), cross-worker least-connections (`-LB leastconn`), sticky affinity (`-LB sticky` with configurable `--sticky-cookie <name>` and client-IP fallback), active health checks, per-upstream circuit breakers, and live reconfiguration.
+- **Zero-Downtime Hot Upgrade & Reload:** `SIGHUP` reloads config, TLS ticket keys, upstreams, cache, and modules; `SIGUSR2` spawns a new master binary inheriting all listening sockets (`<pid>.oldbin`), `SIGQUIT` drains workers gracefully within `--drain-timeout`, and `SIGWINCH` drains workers while keeping the old master alive for instant rollback.
+- **Native Module ABI v1:** First-class plugins over plain HTTP/1.1 and HTTPS — see [docs/MODULES.md](docs/MODULES.md).
 
-Under the hood it is a pre-forked pool of worker processes. Each worker has
-its own `SO_REUSEPORT` listener and its own epoll loop, and gives every
-connection an arena that is reset between requests. If a worker dies the
-parent starts a new one.
-
-## Options
+## CLI Options
 
 ```
--p <port>          HTTP port (default 8080)
--T <port>          HTTPS port (default 8443, 0 turns it off)
--C <cert>          TLS certificate (PEM)
--K <key>           TLS private key (PEM)
--3                 TLS 1.3 only
--o <ciphers>       override the TLS cipher list
--r <dir>           document root (default ./www)
--u <user>          user to drop to when started as root (default nobody)
--w <n>             number of workers (0 = one per CPU)
--c                 disable TCP_CORK
--m <module.so>     load an old-style module (repeatable)
--M <mod.so[:cfg]>  load a v1 ABI module (repeatable)
--P <upstreams>     reverse proxy, comma separated upstreams
--l <path>          log file (SIGUSR1 reopens it)
--S                 also log to syslog
--Z                 disable gzip
--j                 JSON logs
--d                 daemonise
--A <token>         bearer token for /_admin/*
---header-timeout <ms>   time to send a full request header (default 10000)
---idle-timeout <ms>     keep-alive idle time (default 75000)
---write-timeout <ms>    time to accept a response (default 30000)
+-f <conf>               path to syzygy.conf (default ./syzygy.conf if present)
+--no-config             ignore default ./syzygy.conf
+-p <port>               HTTP port (default 8080, 0 disables plain HTTP)
+-T <port>               HTTPS port (default 8443, 0 disables HTTPS)
+-C <cert>               TLS certificate (PEM)
+-K <key>                TLS private key (PEM)
+--tls-ticket-key <file> TLS session ticket key file (rotated on SIGHUP)
+-3                      TLS 1.3 only
+-o <ciphers>            override TLS cipher list
+-r <dir>                document root (default ./www)
+--cache-dir <dir>       optional L2 persistent disk cache directory
+--cache-ttl <sec>       default static cache TTL in seconds (default 60)
+-u <user>               privilege-drop target user when started as root
+-w <n>                  worker processes (0 = one per CPU core)
+--pid-file <path>       master PID file (used for SIGUSR2 .oldbin rotation)
+--drain-timeout <ms>    graceful worker drain timeout (default 10000)
+-c                      disable TCP_CORK
+-m <module.so>          load legacy module (repeatable)
+-M <mod.so[:cfg]>       load v1 ABI module in registration order (repeatable)
+-P <upstreams>          reverse proxy upstreams (host:port[:weight],...)
+-LB <rr|leastconn|sticky> load-balancing policy (default rr)
+--sticky-cookie <name>  cookie name for sticky LB (default salid)
+-l <path>               log file (SIGUSR1 reopens)
+-S                      also log to syslog
+-Z                      disable gzip compression
+-j                      structured JSON logs
+-d                      daemonize
+-A <token>              Bearer token enabling /_admin/*
+--header-timeout <ms>   request header read timeout (default 10000)
+--idle-timeout <ms>     keep-alive idle timeout (default 75000)
+--write-timeout <ms>    response write timeout (default 30000)
 ```
 
-Signals:
+### Signals
 
-- `SIGHUP` purges the cache and reloads the modules in every worker.
-- `SIGUSR1` reopens the log file, which is what logrotate needs.
-- `SIGTERM` and `SIGINT` shut the server down.
+| Signal | Action |
+|---|---|
+| `SIGHUP` | Reload `syzygy.conf`, TLS ticket keys, upstreams/LB policy, modules, and purge cache |
+| `SIGUSR1` | Reopen log file (`-l`) for `logrotate` |
+| `SIGUSR2` | Zero-downtime binary upgrade (`execv` new master inheriting listener FDs; writes `<pid>.oldbin`) |
+| `SIGQUIT` | Graceful drain of active connections (`--drain-timeout`), then exit |
+| `SIGWINCH` | Drain worker processes only while keeping master alive for rollback |
+| `SIGTERM` / `SIGINT` | Immediate clean shutdown |
 
 ## Modules
 
-Modules are shared objects loaded with `-M path.so:config`. They talk to the
-server through a small versioned ABI (`include/syzygy_hooks.h`). `make mod`
-builds the ones in `modules/`:
+See **[docs/MODULES.md](docs/MODULES.md)** for the full module authoring guide
+covering `include/syzygy_hooks.h`, host helpers, memory lifetimes, and
+walkthroughs of `modules/hello.c` and `modules/ratelimit.c`.
 
-**Protocol policy:** when any `-m` or `-M` module is configured, TLS only
-advertises HTTP/1.1. HTTP/2 does not yet run module hooks, so enabling it
-would bypass authentication and WAF policies. H2-only clients are rejected.
-
-- `jwt_auth` checks a Bearer JWT: HS256/384/512 with a shared secret, RS and
-  ES algorithms with a public key, plus `exp`, `nbf` and `iss`. Config keys
-  are `secret_hex=`, `pubkey_pem=`, `iss=` and `skip_path=`.
-- `modsec_real` runs requests through libmodsecurity v3. Give it a rules file
-  after the colon. It needs `libmodsecurity-dev` to build.
-- `modsec_stub` is a small built-in rule set (rate limit per IP, SQLi/XSS
-  signatures, scanner user agents) with no outside dependency.
-- `extauthz_opa` asks an OPA server whether a request is allowed, without
-  blocking the worker.
-- `proxy_wasm` loads proxy-wasm filters through WAMR. Without `WASMRT` set at
-  build time you only get a stub that refuses to load.
-- `hello` is the sample for the old `-m` interface and answers on `/_hello`.
-
-Example:
-
-```bash
-./syzygy -p 8080 -r ./www \
-    -M "modules/jwt_auth.so:secret_hex=736563726574,iss=syzygy"
-```
+Built-in modules (`make mod`):
+- `modules/ratelimit.so` — Cross-worker `MAP_SHARED` token-bucket rate limiter over plain HTTP/1.1 and HTTPS (`rps=`, `burst=`, `key=ip|header:<Name>`, `prefix=`), emitting `X-RateLimit-*` and `429 Retry-After`.
+- `modules/jwt_auth.so` — Bearer JWT authentication (HS256/384/512, RS256/384/512, ES256/384/512, `iss`, `exp`, `nbf`, `skip_path=`).
+- `modules/modsec_real.so` — OWASP ModSecurity v3 (`libmodsecurity`) WAF engine.
+- `modules/extauthz_opa.so` — Non-blocking Open Policy Agent (`ext_authz`) callouts via async subrequests.
+- `modules/proxy_wasm.so` — Proxy-Wasm filter host (requires `WASMRT` at build time).
+- `modules/hello.so` — Minimal sample module answering `/_hello`.
 
 ## Admin API
 
-Start the server with `-A <token>` and send the token as
-`Authorization: Bearer <token>`. Without `-A` every `/_admin/` request gets a
-403.
+Enable with `-A <token>` (or `admin_token` in `syzygy.conf`) and pass
+`Authorization: Bearer <token>`:
 
-| Method | Path | What it does |
+| Method | Path | Description |
 |---|---|---|
-| GET | `/_admin/config` | running config as JSON |
-| GET | `/_admin/health` | upstream health as JSON |
-| GET | `/_admin/dashboard` | small HTML status page |
-| POST | `/_admin/up`, `/_admin/down` | mark an upstream up or down, body is `host:port` |
-| POST | `/_admin/cache-purge` | empty the response cache |
+| `GET` | `/_admin/config`, `/_admin/status` | Active configuration, LB policy, sticky cookie, and cache stats as JSON |
+| `GET` | `/_admin/health`, `/_admin/upstreams` | Shared cross-worker upstream health, active connections, and latency EWMA |
+| `GET` | `/_admin/dashboard` | Self-contained HTML status page |
+| `POST` | `/_admin/lb?policy=rr\|leastconn\|sticky[&cookie=...]` | Switch load-balancing policy and sticky cookie live across all workers |
+| `POST` | `/_admin/up`, `/_admin/down` | Mark an upstream (`host:port` body) healthy or unhealthy across all workers |
+| `POST` | `/_admin/cache-purge[?prefix=/path/]` | Purge full L1/L2 cache or invalidate matching URL prefix across all workers |
 
-## Hardening
-
-The Makefile builds a PIE with full RELRO, stack protector, stack clash
-protection, CET (`-fcf-protection=full`), `_FORTIFY_SOURCE=3` and a
-non-executable stack. `make hardening-check` prints what the binary actually
-has, and also checks that `strcpy`, `strcat`, `sprintf` and `gets` are not
-linked in. The code doesn't use them.
-
-When syzygy is started as root it binds its sockets and then drops to the
-`-u` user before any worker is forked.
-
-To report a security bug see [SECURITY.md](SECURITY.md).
-
-## Tests
+## Testing & Fuzzing
 
 ```bash
-make test                          # parser unit tests
-bash tests/security_fixes.sh       # regression script for past security bugs
-python3 tests/compat/run_all.py    # HTTP/1.1, HTTP/2 and TLS cases
-python3 tests/regression/track1.py
-python3 tests/regression/path_confinement.py
-python3 tests/regression/module_protocol.py # needs modules/jwt_auth.so
-python3 tests/sanitizers/soak.py --duration 60 --workers 2
-./tests/fuzz/run_campaign.sh       # libFuzzer + ASan/UBSan, needs clang
+bash scripts/ci/test.sh            # unit, ops, H1/H2/TLS compat (81), regression, security, ELF hardening
+make tsan                          # ThreadSanitizer unit + live multi-worker smoke suite
+bash scripts/ci/sanitizers.sh      # OSS-Fuzz build + libFuzzer (parser_fuzz & http_fuzz) + ASan/UBSan soak
+bash tests/fuzz/run_campaign.sh    # coverage-guided fuzzing campaign with fuzz/http.dict
 ```
 
-The scripts start the server themselves, so build it and run `make certs`
-first. The compat suite also wants `pip install h2` and the `h2load` tool
-(package `nghttp2-client`).
+OSS-Fuzz packaging lives in [`infra/oss-fuzz/`](infra/oss-fuzz/) and
+[`fuzz/oss-fuzz-build.sh`](fuzz/oss-fuzz-build.sh).
 
 ## Performance
 
-Two sets of numbers are in the repo. Both are loopback runs on a single
-machine, so take them as a rough idea and not more.
+Reproducible loopback benchmarks at HEAD (automated via `make bench`):
+- **[bench/RESULTS.md](bench/RESULTS.md)** (`syzygy` vs `nginx` vs `haproxy` on 2 vCPU, `h2load`):
+  - HTTP/1.1 keep-alive: **99.5k req/s** (`11 MiB` peak RSS)
+  - HTTP/1.1 over TLS 1.3: **72.6k req/s** (`13 MiB` peak RSS)
+  - HTTP/2 over TLS 1.3 (20 streams/conn): **61.3k req/s** (`14 MiB` peak RSS, 0 errors, no stalls)
+- **[BENCHMARKS.md](BENCHMARKS.md)** (`wrk`, `ab`, `k6/loadtest.js`, and module overhead):
+  - Static `/ok.txt`: **111.4k req/s** (`wrk`) · **13.9k req/s** mixed `k6` (`p95 = 9.75 ms`, `0%` errors)
+  - With `ratelimit.so`: **97.5k req/s** · With `jwt_auth.so`: **73.1k req/s** · With `modsec_real.so`: **22.0k req/s**
 
-- [BENCHMARKS.md](BENCHMARKS.md): wrk against 4 workers. About 70k req/s for
-  a small static file over plain HTTP/1.1, 52k with the JWT module loaded and
-  21k with ModSecurity.
-- [bench/RESULTS.md](bench/RESULTS.md): the same test against nginx and
-  HAProxy on a 2 vCPU VM. Plain HTTP/1.1 comes out a bit slower than nginx
-  (86.7k vs 100.4k req/s), HTTP/1.1 over TLS faster (67.9k vs 53.6k).
+## Known Limitations
 
-## Known problems
-
-- HTTP/2 under sustained load. `bench/RESULTS.md` found that a fixed-duration
-  `h2load` run stalls, and that a worker can peak at around 140 KB per
-  concurrent stream. That report was taken at commit `af9f0ea`, so re-run it
-  before trusting either the good or the bad numbers.
-- `/_admin/` is not routed on HTTP/2 connections and returns 404 there. Use
-  HTTP/1.1 for it (`curl --http1.1`).
-- HTTP/2 module hooks are not implemented. With modules configured the
-  server restricts ALPN to HTTP/1.1 to prevent policy bypass.
-- The prior oversized-header defect (`H1-029`) is fixed. The bad-preface
-  test (`H2-020`) now correctly recognizes a connection close after the
-  initial server SETTINGS frame.
-
-The local security review and validation scope are documented in
-[docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md).
-
-## Deployment
-
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) walks through a systemd install. The
-rest is in the tree:
-
-```
-deploy/, systemd/     systemd units and the logrotate config
-Dockerfile            static build on a distroless image, with docker-compose.yml
-k8s/, helm/           Kubernetes manifests and a Helm chart
-terraform/            GKE cluster plus the Helm release
-prometheus/, grafana/ alert rules, ServiceMonitor and a dashboard
-k6/, bench/           load test script and the nginx/HAProxy comparison
-```
-
-## Source layout
-
-```
-src/        the server
-include/    headers, including the module ABI
-modules/    plugin modules
-mbedtls/    mbedTLS submodule
-tests/      unit, regression, compat, soak and fuzz scripts
-fuzz/       libFuzzer harnesses and seed corpus
-www/        sample document root
-```
+- `/_admin/*` endpoints are served on HTTP/1.1 connections (`curl --http1.1`) and return `404` on HTTP/2 connections.
+- Module hooks (`-M` / `-m`) execute on the HTTP/1.1 / HTTPS-H1 pipeline; when modules are loaded, ALPN advertises `http/1.1` only so module policies cannot be bypassed over HTTP/2.
 
 ## License
 

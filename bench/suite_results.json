@@ -1,0 +1,55 @@
+{
+  "date_utc": "2026-12-04",
+  "cpus": 2,
+  "workers": 2,
+  "wrk_ok": {
+    "rps": 111420.0,
+    "transfer_per_sec": "43.35MB",
+    "p50": "411.00us",
+    "p90": "2.04ms",
+    "p99": "4.76ms"
+  },
+  "wrk_1k": {
+    "rps": 106046.16,
+    "transfer_per_sec": "181.53MB",
+    "p50": "432.00us",
+    "p90": "2.23ms",
+    "p99": "4.83ms"
+  },
+  "ab_ok": {
+    "requests": 25000,
+    "failed": 0,
+    "rps": 22461.33
+  },
+  "k6": {
+    "total_reqs": 139281,
+    "rps": 13924.91047558322,
+    "avg_ms": 3.517115619122468,
+    "p95_ms": 9.745016,
+    "max_ms": 42.689274,
+    "fail_rate": 0.0,
+    "data_mb": 711.75417137146,
+    "raw_tail": "     http_req_sending...............: avg=18.37\u00b5s min=2.36\u00b5s  med=4.09\u00b5s  max=16.94ms p(90)=6.31\u00b5s  p(95)=41.55\u00b5s\n     http_req_tls_handshaking.......: avg=0s      min=0s      med=0s      max=0s      p(90)=0s      p(95)=0s     \n     http_req_waiting...............: avg=3.42ms  min=17.86\u00b5s med=2.66ms  max=36.4ms  p(90)=7.2ms   p(95)=9.46ms \n     http_reqs......................: 139281  13924.910476/s\n     iteration_duration.............: avg=3.58ms  min=59.91\u00b5s med=2.77ms  max=42.75ms p(90)=7.42ms  p(95)=9.84ms \n     iterations.....................: 139281  13924.910476/s\n     vus............................: 50      min=50               max=50\n     vus_max........................: 50      min=50               max=50\n\n\nrunning (10.0s), 00/50 VUs, 139281 complete and 0 interrupted iterations\ndefault \u2713 [ 100% ] 50 VUs  10s"
+  },
+  "wrk_jwt": {
+    "rps": 73080.23,
+    "transfer_per_sec": "28.44MB",
+    "p50": "664.00us",
+    "p90": "0.92ms",
+    "p99": "6.24ms"
+  },
+  "wrk_ratelimit": {
+    "rps": 97485.01,
+    "transfer_per_sec": "45.37MB",
+    "p50": "450.00us",
+    "p90": "2.70ms",
+    "p99": "6.47ms"
+  },
+  "wrk_modsec": {
+    "rps": 22010.05,
+    "transfer_per_sec": "8.56MB",
+    "p50": "2.08ms",
+    "p90": "2.98ms",
+    "p99": "10.05ms"
+  }
+}

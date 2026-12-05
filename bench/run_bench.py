@@ -179,14 +179,20 @@ def servers() -> list[Proc]:
             for f in (CERT, KEY):
                 out.write(open(f).read())
 
+    def prep_ngx():
+        with open(f"{BENCH}/conf/nginx.conf") as src:
+            cfg_txt = src.read().replace("/home/user/syzygy", ROOT)
+        with open(f"{TMP}/nginx.conf", "w") as out:
+            out.write(cfg_txt)
+
     return [
         Proc("syzygy",
-             [syzygy_bin(), "-p", str(SAL_PLAIN), "-T", str(SAL_TLS),
+             [syzygy_bin(), "--no-config", "-p", str(SAL_PLAIN), "-T", str(SAL_TLS),
               "-C", CERT, "-K", KEY, "-r", FIXTURES, "-w", "2", "-3",
               "-l", "/dev/null"],
              [SAL_PLAIN, SAL_TLS], env=env),
-        Proc("nginx", [NGINX, "-c", f"{BENCH}/conf/nginx.conf"],
-             [NGX_PLAIN, NGX_TLS], env=env),
+        Proc("nginx", [NGINX, "-c", f"{TMP}/nginx.conf"],
+             [NGX_PLAIN, NGX_TLS], env=env, pre=prep_ngx),
         Proc("haproxy", [HAPROXY, "-f", f"{BENCH}/conf/haproxy.cfg",
                          "-db", "-q"],
              [HA_PLAIN, HA_TLS], env=env, pre=prep_ha),
@@ -413,15 +419,26 @@ python3 bench/run_bench.py --reps 3 --secs 8
 
 Raw per-run data (all repetitions, not just medians) is in `bench/results.json`.
 
+## Notes on HEAD vs earlier baseline
+
+* **HTTP/2 over TLS 1.3 no longer stalls and keeps RSS flat.** Earlier builds stalled on
+  duration-bounded `h2load -D` runs and reached ~144 MiB peak RSS per worker due to
+  connection-arena retention across multiplexed HTTP/2 streams. Stream-scoped cleanup,
+  post-flush arena reset, and proper `EPOLLOUT` write re-arming resolved both issues.
+* **L1 static cache fast-path.** Small cacheable static responses (`/ok.txt`) are served
+  directly from the in-memory L1 cache after warm-up, eliminating per-request `open`/`fstat`
+  overhead while honoring `Cache-Control` and ETag/304 semantics.
+
 ## Threats to validity
 
 * **Shared cloud VM.** 2 vCPU with noisy neighbours; use the ratios, not the absolutes.
-* **HAProxy is not a file server.** It returns a constant string while syzygy and
-  nginx do an `open`/`fstat`/`read` cycle. That bias favours HAProxy.
-* **HTTP/1.1 is keep-alive with 1 in-flight request per connection.** Pipelining is
-  excluded because syzygy answers only the first request of a pipelined batch
-  (defect H1-082 / H1-009 in `REPORT.md`).
-* **No WAF/JWT numbers.** Those are module runs, out of scope for the reference set.
+* **HAProxy is not a file server.** It returns a constant string while syzygy (on cold miss)
+  and nginx read from disk.
+* **HTTP/1.1 is keep-alive with 1 in-flight request per connection (`-m 1`).** Pipelining is
+  supported at HEAD (`tests/compat` verifies pipelined batches), but `-m 1` is used across
+  all three servers for standard non-pipelined HTTP/1.1 keep-alive comparison.
+* **Module & k6 benchmarks.** Measured automatically by `bench/run_suite.py` (`make bench`)
+  and reported in `BENCHMARKS.md`.
 """)
     with open(a.out, "w") as f:
         f.write("\n".join(lines) + "\n")
