@@ -44,6 +44,8 @@ typedef struct {
     atomic_uint_fast64_t proxy_errors;
     atomic_uint_fast64_t cb_trips;
     atomic_uint_fast64_t log_drops;
+    atomic_uint_fast64_t tls_tickets_issued;
+    atomic_uint_fast64_t tls_tickets_resumed;
     atomic_uint_fast64_t active_connections;
     atomic_uint_fast64_t uptime_seconds;
     atomic_uint_fast64_t start_time;

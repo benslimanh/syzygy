@@ -21,21 +21,22 @@
  ***************************************************************************/
 
 /*
- * cache.h - Bounded LRU response cache with TTL.
- * Keyed by (method, path, accept-encoding). Values carry a body pointer
- * that the cache owns; entries evict on capacity pressure or TTL expiry.
+ * cache.h - Bounded L1 LRU memory cache + optional L2 disk-backed tier,
+ * Cache-Control policy evaluation, prefix purge, and cross-worker purge sync.
  */
 #ifndef SYZYGY_CACHE_H
 #define SYZYGY_CACHE_H
 
 #include "common.h"
+#include "arena.h"
 
 typedef struct cache_entry {
     char            key[SYZYGY_MAX_URI + 64];
     uint8_t        *body;
     size_t          body_len;
     char            content_type[64];
-    char            etag[32];
+    char            etag[64];
+    char            cache_control[128];
     bool            gzipped;
     int             status;
     time_t          expires_at;
@@ -45,29 +46,76 @@ typedef struct cache_entry {
 } cache_entry_t;
 
 typedef struct {
-    cache_entry_t **buckets;
-    size_t          nbuckets;
-    size_t          count;
-    size_t          max_entries;
-    size_t          max_bytes;
-    size_t          total_bytes;
-    cache_entry_t  *lru_head;
-    cache_entry_t  *lru_tail;
-    pthread_mutex_t mtx;
+    bool     has_header;
+    bool     no_store;
+    bool     no_cache;
+    bool     is_private;
+    bool     has_max_age;
+    uint32_t max_age_sec;
+    char     header_val[128];
+} cache_policy_t;
+
+typedef struct {
+    const uint8_t *body;          /* copied into caller's arena */
+    size_t         body_len;
+    char           content_type[64];
+    char           etag[64];
+    char           cache_control[128];
+    bool           gzipped;
+    int            status;
+} cache_hit_t;
+
+struct cache_shm;
+
+typedef struct {
+    bool              initialized;
+    cache_entry_t   **buckets;
+    size_t            nbuckets;
+    size_t            count;
+    size_t            max_entries;
+    size_t            max_bytes;
+    size_t            total_bytes;
+    cache_entry_t    *lru_head;
+    cache_entry_t    *lru_tail;
+    pthread_mutex_t   mtx;
+    char              disk_dir[SYZYGY_PATH_MAX];
+    bool              disk_enabled;
+    uint64_t          local_purge_seq;
+    struct cache_shm *shm;
 } cache_t;
 
-int   cache_init(cache_t *c, size_t max_entries, size_t max_bytes);
-void  cache_destroy(cache_t *c);
-/* Returns cached body pointer (do not free; valid until evict) */
-const cache_entry_t *cache_get(cache_t *c, const char *key);
-void  cache_put(cache_t *c, const char *key, int status, const char *ct,
-                const char *etag, bool gzipped,
-                const uint8_t *body, size_t blen, uint32_t ttl_sec);
-void  cache_purge(cache_t *c);
-int   cache_purge_key(cache_t *c, const char *key);
+int    cache_init(cache_t *c, size_t max_entries, size_t max_bytes);
+int    cache_set_disk_dir(cache_t *c, const char *dir);
+void   cache_destroy(cache_t *c);
 
-/* helpers to build a key */
+/* Returns cached entry pointer (for single-threaded callers/tests) */
+const cache_entry_t *cache_get(cache_t *c, const char *key);
+
+/* Arena-safe lookup (copies body + metadata under lock; promotes L2 disk hits) */
+bool   cache_lookup_arena(cache_t *c, const char *key, arena_t *a, cache_hit_t *out);
+
+void   cache_put(cache_t *c, const char *key, int status, const char *ct,
+                 const char *etag, bool gzipped,
+                 const uint8_t *body, size_t blen, uint32_t ttl_sec);
+
+void   cache_put_ex(cache_t *c, const char *key, int status, const char *ct,
+                    const char *etag, const char *cache_control, bool gzipped,
+                    const uint8_t *body, size_t blen, uint32_t ttl_sec);
+
+void   cache_purge(cache_t *c);
+int    cache_purge_key(cache_t *c, const char *key);
+size_t cache_purge_prefix(cache_t *c, const char *uri_prefix);
+void   cache_stats(cache_t *c, size_t *entries_out, size_t *bytes_out);
+
+/* Helpers to build a cache key */
 size_t cache_make_key(char *dst, size_t dstcap, const char *method,
                       const char *path, const char *ae);
+
+/* Cache-Control evaluation from header value and on-disk metadata */
+void   cache_parse_control(const char *cc_val, cache_policy_t *out);
+void   cache_read_disk_policy(const char *www_root, const char *uri_path,
+                              size_t uri_plen, const char *fs_path,
+                              cache_policy_t *out);
+bool   cache_request_bypasses(const http_request_t *req, bool *req_no_store);
 
 #endif

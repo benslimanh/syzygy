@@ -108,6 +108,10 @@
 #define SYZYGY_GZIP_LEVEL        6
 #define SYZYGY_DEFAULT_WWW_DIR   "./www"
 #define SYZYGY_DEFAULT_USER      "nobody"
+#define SYZYGY_DEFAULT_CONF_PATH "syzygy.conf"
+#define SYZYGY_DEFAULT_STICKY_COOKIE "salid"
+#define SYZYGY_DEFAULT_DRAIN_MS  10000
+#define SYZYGY_DEFAULT_TICKET_SEC 86400
 #define SYZYGY_METRICS_PATH      "/metrics"
 #define SYZYGY_HEALTHZ_PATH      "/healthz"
 #define SYZYGY_MAX_REQ_BODY      (1u << 20)   /* 1 MiB max request body */
@@ -156,8 +160,8 @@ typedef enum {
     HTTP_200 = 200, HTTP_206 = 206, HTTP_301 = 301, HTTP_302 = 302,
     HTTP_304 = 304, HTTP_400 = 400, HTTP_403 = 403, HTTP_404 = 404,
     HTTP_405 = 405, HTTP_409 = 409, HTTP_416 = 416, HTTP_413 = 413,
-    HTTP_414 = 414, HTTP_431 = 431, HTTP_500 = 500, HTTP_501 = 501,
-    HTTP_502 = 502, HTTP_503 = 503, HTTP_504 = 504
+    HTTP_414 = 414, HTTP_429 = 429, HTTP_431 = 431, HTTP_500 = 500,
+    HTTP_501 = 501, HTTP_502 = 502, HTTP_503 = 503, HTTP_504 = 504
 } http_status_t;
 
 /* ---------- Generic header key/value ---------- */
@@ -227,6 +231,9 @@ typedef struct syzygy_config {
     bool        enable_metrics;
     bool        enable_proxy;
     char        proxy_upstream[1024];
+    int         lb_algo;                  /* lb_algo_t (rr, leastconn, sticky, sticky_ip) */
+    char        sticky_cookie[64];        /* sticky-session cookie name (default "salid") */
+    char        proxy_prefix[128];        /* URL prefix routed to proxy (default "/_") */
         char        modules[16][SYZYGY_PATH_MAX];
         int         nmodules;
         char        v1modules[16][SYZYGY_PATH_MAX];  /* stable v1 ABI */
@@ -237,22 +244,33 @@ typedef struct syzygy_config {
     int         cb_threshold;         /* circuit breaker */
     int         cb_recovery_ms;
     size_t      cache_max_mb;
+    char        cache_disk_dir[SYZYGY_PATH_MAX];     /* optional L2 disk-backed cache dir */
+    uint32_t    cache_default_ttl_sec;
     char        admin_token[128];
     /* TLS configurability */
     bool        tls13_only;
     char        tls_ciphers[256];
     char        tls_ciphersuites[256];
+    char        tls_ticket_key_path[SYZYGY_PATH_MAX];/* optional shared TLS session ticket key */
+    uint32_t    tls_ticket_lifetime_sec;
     char        log_path[SYZYGY_PATH_MAX];
     bool        log_syslog;
+    bool        log_json;
+    char        config_path[SYZYGY_PATH_MAX];
+    char        pid_path[SYZYGY_PATH_MAX];
     /* Connection lifetime limits (milliseconds). 0 disables that limit. */
     uint32_t    header_timeout_ms;   /* first byte -> complete request header */
     uint32_t    idle_timeout_ms;     /* keep-alive idle, no bytes queued      */
     uint32_t    write_timeout_ms;    /* response queued but peer not reading  */
+    uint32_t    drain_timeout_ms;    /* graceful drain budget on SIGUSR2/QUIT */
 } syzygy_config_t;
 
 extern syzygy_config_t g_cfg;
 extern volatile sig_atomic_t g_shutdown;
 extern volatile sig_atomic_t g_reload;
+extern volatile sig_atomic_t g_logrotate;
+extern volatile sig_atomic_t g_upgrade;
+extern volatile sig_atomic_t g_drain;
 
 /* ---------- Shared utility declarations ---------- */
 void syzygy_die(const char *fmt, ...) SYZYGY_NORETURN SYZYGY_PRINTF(1, 2);
@@ -308,6 +326,7 @@ void http_request_reset(http_request_t *req);
 /* Set a socket option without aborting */
 int  syzygy_set_nonblock(int fd);
 void syzygy_set_cloexec(int fd);
+void syzygy_clear_cloexec(int fd);
 
 /* Networking helpers */
 int syzygy_listen_tcp(uint16_t port, bool reuseport);

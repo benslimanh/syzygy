@@ -93,6 +93,7 @@ typedef struct conn {
     bool              req_parsed;          /* we've parsed a full request and haven't reset yet */
     bool              req_mod_done;        /* on_request_headers phase already ran */
     size_t            req_consumed;        /* bytes in rbuf belonging to the current request */
+    void             *mod_local[16];       /* per-request module local storage slots */
 
     /* Timing */
     uint64_t         last_io_ns;
@@ -120,6 +121,9 @@ int     conn_flush(conn_t *c);
  * expired connections written to `out` (at most `max`); the caller destroys
  * them with conn_destroy(). */
 int      conn_collect_expired(conn_t **out, int max, uint64_t now_ns);
+int      conn_begin_drain(conn_t **idle_out, int max);
+int      conn_collect_all(conn_t **out, int max);
+size_t   conn_live_count(void);
 uint64_t conn_now_ns(void);
 
 /* Exposed for async subrequest completion callbacks */

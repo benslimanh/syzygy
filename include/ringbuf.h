@@ -21,16 +21,15 @@
  ***************************************************************************/
 
 /*
- * ringbuf.h - Single-producer single-consumer lock-free byte ring buffer,
- * used to decouple worker threads that produce JSON log lines from the
- * single logging thread that writes to stderr/file. On x86_64 the
- * acquire/release semantics are free via volatile stores; we use
- * __atomic builtins for portability.
+ * ringbuf.h - Thread-safe MPSC/MPMC byte ring buffer, used to decouple
+ * worker + background threads (health-checker, subrequester) that produce
+ * structured log lines from the drain consumer that flushes to disk/stderr.
  */
 #ifndef SYZYGY_RINGBUF_H
 #define SYZYGY_RINGBUF_H
 
 #include "common.h"
+#include <pthread.h>
 #include <stdatomic.h>
 
 typedef struct {
@@ -38,6 +37,8 @@ typedef struct {
     size_t          cap;    /* power of two */
     atomic_size_t   head;   /* producer */
     atomic_size_t   tail;   /* consumer */
+    pthread_mutex_t write_mtx;
+    pthread_mutex_t read_mtx;
 } ringbuf_t;
 
 int  ringbuf_init(ringbuf_t *r, size_t cap);

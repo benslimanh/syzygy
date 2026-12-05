@@ -30,6 +30,8 @@ syzygy_config_t g_cfg;
 volatile sig_atomic_t g_shutdown;
 volatile sig_atomic_t g_reload;
 volatile sig_atomic_t g_logrotate;
+volatile sig_atomic_t g_upgrade;
+volatile sig_atomic_t g_drain;
 
 void SYZYGY_NORETURN SYZYGY_PRINTF(1,2) syzygy_die(const char *fmt, ...)
 {
@@ -78,6 +80,12 @@ void syzygy_set_cloexec(int fd)
 {
     int fl = fcntl(fd, F_GETFD, 0);
     if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+}
+
+void syzygy_clear_cloexec(int fd)
+{
+    int fl = fcntl(fd, F_GETFD, 0);
+    if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC);
 }
 
 int syzygy_listen_tcp(uint16_t port, bool reuseport)
@@ -131,21 +139,30 @@ int syzygy_drop_privileges(const char *user, const char *chroot_dir)
 static void sig_handler(int sig)
 {
     if (sig == SIGINT || sig == SIGTERM) g_shutdown = 1;
-    if (sig == SIGHUP) g_reload = 1;
+    if (sig == SIGHUP)  g_reload = 1;
     if (sig == SIGUSR1) g_logrotate = 1;
-    if (sig == SIGPIPE) return;
+    if (sig == SIGUSR2)  g_upgrade = 1;
+    if (sig == SIGQUIT)  g_drain = 1;
+    if (sig == SIGWINCH) g_drain = 2;
+    if (sig == SIGPIPE)  return;
 }
 
 void syzygy_install_signals(void)
 {
-    struct sigaction sa = { .sa_handler = sig_handler, .sa_flags = SA_RESTART };
+    /* Control signals interrupt blocking syscalls (epoll_wait/nanosleep)
+     * so shutdown, hot upgrade, and reload react immediately. */
+    struct sigaction sa = { .sa_handler = sig_handler, .sa_flags = 0 };
     sigemptyset(&sa.sa_mask);
-    sigaction(SIGINT,  &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGHUP,  &sa, NULL);
-    sigaction(SIGUSR1, &sa, NULL);
+    sigaction(SIGINT,   &sa, NULL);
+    sigaction(SIGTERM,  &sa, NULL);
+    sigaction(SIGHUP,   &sa, NULL);
+    sigaction(SIGUSR1,  &sa, NULL);
+    sigaction(SIGUSR2,  &sa, NULL);
+    sigaction(SIGQUIT,  &sa, NULL);
+    sigaction(SIGWINCH, &sa, NULL);
     sa.sa_handler = SIG_IGN;
-    sigaction(SIGPIPE, &sa, NULL);
+    sa.sa_flags   = SA_RESTART;
+    sigaction(SIGPIPE,  &sa, NULL);
 }
 
 const char *http_status_text(http_status_t s)
@@ -164,6 +181,7 @@ const char *http_status_text(http_status_t s)
         case HTTP_413: return "Payload Too Large";
         case HTTP_414: return "URI Too Long";
         case HTTP_416: return "Range Not Satisfiable";
+        case HTTP_429: return "Too Many Requests";
         case HTTP_431: return "Request Header Fields Too Large";
         case HTTP_500: return "Internal Server Error";
         case HTTP_501: return "Not Implemented";

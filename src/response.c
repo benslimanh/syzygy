@@ -66,6 +66,43 @@ void response_set_etag(http_response_t *r, const char *etag)
 {
     snprintf(r->etag, sizeof r->etag, "%s", etag ? etag : "");
 }
+void response_set_cache_control(http_response_t *r, const char *cc)
+{
+    snprintf(r->cache_control, sizeof r->cache_control, "%s", cc ? cc : "");
+}
+void response_set_cookie(http_response_t *r, const char *sc)
+{
+    snprintf(r->set_cookie, sizeof r->set_cookie, "%s", sc ? sc : "");
+}
+
+int response_add_header(http_response_t *r, const char *name, const char *val)
+{
+    if (!r || !r->arena || !name || !name[0] || !val) return -1;
+    /* Reject CR/LF header injection */
+    for (const char *p = name; *p; p++)
+        if (*p == '\r' || *p == '\n' || *p == ':') return -1;
+    for (const char *p = val; *p; p++)
+        if (*p == '\r' || *p == '\n') return -1;
+
+    size_t nlen = strlen(name);
+    size_t vlen = strlen(val);
+    size_t need = nlen + vlen + 5;
+    char *line = arena_alloc(r->arena, need);
+    resp_hdr_t *node = arena_alloc(r->arena, sizeof *node);
+    if (!line || !node) return -1;
+    memcpy(line, name, nlen);
+    line[nlen] = ':';
+    line[nlen + 1] = ' ';
+    memcpy(line + nlen + 2, val, vlen);
+    line[nlen + 2 + vlen] = '\r';
+    line[nlen + 3 + vlen] = '\n';
+    line[nlen + 4 + vlen] = '\0';
+    node->line = line;
+    node->len  = nlen + vlen + 4;
+    node->next = r->extra_hdrs;
+    r->extra_hdrs = node;
+    return 0;
+}
 
 int response_add_buf(http_response_t *r, const void *buf, size_t len)
 {
@@ -138,6 +175,20 @@ int response_finalize_headers(http_response_t *r, bool tls)
     if (r->etag[0]) {
         n = snprintf(p, rem, "ETag: %s\r\n", r->etag);
         p += n; rem -= (size_t)n;
+    }
+    if (r->cache_control[0]) {
+        n = snprintf(p, rem, "Cache-Control: %s\r\n", r->cache_control);
+        p += n; rem -= (size_t)n;
+    }
+    if (r->set_cookie[0]) {
+        n = snprintf(p, rem, "Set-Cookie: %s\r\n", r->set_cookie);
+        p += n; rem -= (size_t)n;
+    }
+    for (resp_hdr_t *eh = r->extra_hdrs; eh; eh = eh->next) {
+        if (eh->len + 4 >= rem) break;
+        memcpy(p, eh->line, eh->len);
+        p += eh->len;
+        rem -= eh->len;
     }
     if (r->status == HTTP_206 && r->content_range[0]) {
         n = snprintf(p, rem, "Content-Range: %s\r\n", r->content_range);

@@ -64,10 +64,13 @@ typedef struct subrequest {
     void             *module_ctx;
     void             *tag;
     subreq_cb_t       cb;
-    struct subrequest *next;
+    struct subrequest *q_next;          /* worker queue link (s->mtx) */
+    struct subrequest *pending_next;    /* timeout scan link (g_pending_mtx) */
 
     /* Cancellation / lifecycle */
-    atomic_bool       cancelled;   /* set by conn_destroy to drop the cb */
+    atomic_int        refs;        /* refcount across worker + pending tracker */
+    atomic_bool       cancelled;   /* set by conn_destroy or timeout to abort */
+    atomic_bool       cb_fired;    /* ensures cb fires at most once */
     bool              in_pool;     /* currently queued or running in workers */
     bool              heap_headers; /* headers[] is heap-allocated (free on completion) */
     bool              heap_body;    /* body is heap-allocated (free on completion) */

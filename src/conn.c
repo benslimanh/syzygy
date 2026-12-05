@@ -135,6 +135,46 @@ int conn_collect_expired(conn_t **out, int max, uint64_t now_ns)
     return n;
 }
 
+int conn_begin_drain(conn_t **idle_out, int max)
+{
+    int n = 0;
+    for (conn_t *c = g_all_conns; c; c = c->all_next) {
+        c->keepalive = false;
+        c->resp.keepalive = false;
+        if (c->h2_active && c->h2) {
+            int32_t last_sid = nghttp2_session_get_last_proc_stream_id(c->h2);
+            nghttp2_submit_goaway(c->h2, NGHTTP2_FLAG_NONE, last_sid,
+                                  NGHTTP2_NO_ERROR, NULL, 0);
+            nghttp2_session_send(c->h2);
+            if (!c->whead && !nghttp2_session_want_read(c->h2) &&
+                !nghttp2_session_want_write(c->h2) && n < max) {
+                idle_out[n++] = c;
+            }
+            continue;
+        }
+        if (c->state == CONN_READING && c->rbuf_len == 0 && !c->whead &&
+            (!c->tls || c->ssl_hs_done)) {
+            if (n < max) idle_out[n++] = c;
+        }
+    }
+    return n;
+}
+
+int conn_collect_all(conn_t **out, int max)
+{
+    int n = 0;
+    for (conn_t *c = g_all_conns; c && n < max; c = c->all_next)
+        out[n++] = c;
+    return n;
+}
+
+size_t conn_live_count(void)
+{
+    size_t n = 0;
+    for (conn_t *c = g_all_conns; c; c = c->all_next) n++;
+    return n;
+}
+
 conn_t *conn_create(int fd, bool tls, int worker_id)
 {
     conn_t *c = slab_alloc(&g_conn_slab);
@@ -300,6 +340,7 @@ static int conn_flush_h2(conn_t *c)
         c->wsent = 0;
     }
     c->wtail = NULL; c->wqueued = 0;
+    arena_reset(&c->arena);
     return SYZYGY_OK;
 }
 
@@ -393,8 +434,10 @@ int conn_flush(conn_t *c)
         c->rbuf_len -= c->req_consumed;
         arena_reset(&c->arena);
         http_request_reset(&c->req);
+        memset(c->mod_local, 0, sizeof c->mod_local);
         c->req_parsed = false;
         c->req_consumed = 0;
+        c->req_mod_done = false;
         c->subreq_deadline_ns = 0;
         c->state = CONN_READING;
         c->last_io_ns = ns_now();
@@ -446,11 +489,14 @@ int serve_request_on_conn(conn_t *c)
          * struct to zero after resp_begin has been called (it would wipe
          * slices). Instead reset head/tail/len only. */
         c->resp.head = c->resp.tail = NULL;
+        c->resp.extra_hdrs = NULL;
         c->resp.total_len = 0;
         c->resp.has_body = false;
         c->resp.status = 0;
         c->resp.content_type[0] = '\0';
         c->resp.etag[0] = '\0';
+        c->resp.cache_control[0] = '\0';
+        c->resp.set_cookie[0] = '\0';
         mr = modapi_run_request_headers(g_modlist, c);
         if (mr == 3 /* SYZYGY_AGAIN from module ABI */) {
             c->req_mod_done = true;
@@ -459,7 +505,7 @@ int serve_request_on_conn(conn_t *c)
         c->req_mod_done = true;
         if (mr == SYZYGY_HANDLED || mr == SYZYGY_DENY) {
             resp = &c->resp;
-            resp->keepalive = (req->version == HTTP_VER_11 && !req->connection_close);
+            resp->keepalive = (req->version == HTTP_VER_11 && !req->connection_close && !g_drain);
             resp->head_only = (req->method == HTTP_M_HEAD);
             c->keepalive = resp->keepalive;
             goto emit;
@@ -467,7 +513,7 @@ int serve_request_on_conn(conn_t *c)
     }
 
     response_init(resp, &c->arena, req->method == HTTP_M_HEAD,
-                  req->version == HTTP_VER_11 && !req->connection_close);
+                  req->version == HTTP_VER_11 && !req->connection_close && !g_drain);
     c->keepalive = resp->keepalive;
 
     /* Internal endpoints */
@@ -510,27 +556,38 @@ int serve_request_on_conn(conn_t *c)
     if (g_modules && module_invoke(g_modules, c, resp) == 0) goto emit;
 
     /* Proxy */
-    if (g_cfg.enable_proxy && req->path_len > 1 && req->path[1] == '_') {
-        char *body = NULL; size_t bl = 0; char ct[64] = "";
-        char uri[SYZYGY_MAX_URI];
-        size_t L = MIN(req->uri_len, sizeof uri - 1);
-        memcpy(uri, req->uri, L); uri[L] = '\0';
-        const char *cookie = NULL;
-        for (size_t i = 0; i < req->nheaders; i++) {
-            if (req->headers[i].name_len == 6 &&
-                !strncasecmp(req->headers[i].name, "Cookie", 6)) {
-                cookie = req->headers[i].value;
-                break;
+    if (g_cfg.enable_proxy) {
+        const char *pfx = g_cfg.proxy_prefix[0] ? g_cfg.proxy_prefix : "/_";
+        size_t pfx_len = strlen(pfx);
+        if (req->path_len >= pfx_len && memcmp(req->path, pfx, pfx_len) == 0) {
+            char *body = NULL; size_t bl = 0; char ct[64] = "";
+            char set_cookie[160] = "";
+            char uri[SYZYGY_MAX_URI];
+            size_t L = MIN(req->uri_len, sizeof uri - 1);
+            memcpy(uri, req->uri, L); uri[L] = '\0';
+            const char *cookie = NULL;
+            char cookie_buf[512] = "";
+            for (size_t i = 0; i < req->nheaders; i++) {
+                if (req->headers[i].name_len == 6 &&
+                    !strncasecmp(req->headers[i].name, "Cookie", 6)) {
+                    size_t cl = MIN(req->headers[i].value_len, sizeof cookie_buf - 1);
+                    memcpy(cookie_buf, req->headers[i].value, cl);
+                    cookie_buf[cl] = '\0';
+                    cookie = cookie_buf;
+                    break;
+                }
             }
+            uint16_t st = 0;
+            proxy_do_ex(&g_proxy, &c->arena, uri, c->peer, cookie,
+                        &body, &bl, ct,
+                        set_cookie, sizeof set_cookie, &st);
+            response_set_status(resp, (http_status_t)st);
+            response_set_content_type(resp, ct[0] ? ct : "text/plain");
+            if (set_cookie[0]) response_set_cookie(resp, set_cookie);
+            if (body && !resp->head_only) response_add_buf(resp, body, bl);
+            resp->total_len = bl; resp->has_body = body != NULL;
+            goto emit;
         }
-        uint16_t st = 0;
-        proxy_do(&g_proxy, &c->arena, uri, c->peer, cookie,
-                 &body, &bl, ct, &st);
-        response_set_status(resp, (http_status_t)st);
-        response_set_content_type(resp, ct[0] ? ct : "text/plain");
-        if (body && !resp->head_only) response_add_buf(resp, body, bl);
-        resp->total_len = bl; resp->has_body = body != NULL;
-        goto emit;
     }
 
     /* Static-file handler: only the retrieval methods are meaningful here.
@@ -544,7 +601,51 @@ int serve_request_on_conn(conn_t *c)
         goto emit;
     }
 
-    /* Static file */
+    /* Fast path: check L1/L2 server cache before touching disk */
+    bool req_no_store = false;
+    bool req_bypass_cache = cache_request_bypasses(req, &req_no_store);
+    char req_path_z[SYZYGY_MAX_URI];
+    size_t rplen = MIN(req->path_len, sizeof req_path_z - 1);
+    memcpy(req_path_z, req->path, rplen);
+    req_path_z[rplen] = '\0';
+
+    if (g_cfg.enable_cache && !req->has_range && !req_bypass_cache) {
+        char ckey_try[SYZYGY_MAX_URI + 64];
+        cache_hit_t chit;
+        bool want_gz = g_cfg.gzip && client_accepts_gzip(req->accept_encoding);
+        bool hit = false;
+        if (want_gz) {
+            cache_make_key(ckey_try, sizeof ckey_try, "GET", req_path_z, "gzip");
+            hit = cache_lookup_arena(&g_cache, ckey_try, &c->arena, &chit);
+        }
+        if (!hit) {
+            cache_make_key(ckey_try, sizeof ckey_try, "GET", req_path_z, "");
+            hit = cache_lookup_arena(&g_cache, ckey_try, &c->arena, &chit);
+        }
+        if (hit) {
+            if (g_metrics) atomic_fetch_add_explicit(&g_metrics->cache_hits, 1, memory_order_relaxed);
+            response_set_etag(resp, chit.etag);
+            if (chit.cache_control[0])
+                response_set_cache_control(resp, chit.cache_control);
+            if (req->has_if_none_match && chit.etag[0] &&
+                etag_match(req->if_none_match, chit.etag)) {
+                response_set_status(resp, HTTP_304);
+                resp->has_body = false;
+                resp->total_len = 0;
+                goto emit;
+            }
+            response_set_status(resp, (http_status_t)chit.status);
+            response_set_content_type(resp, chit.content_type);
+            resp->gzipped = chit.gzipped;
+            if (!resp->head_only && chit.body_len > 0)
+                response_add_buf(resp, chit.body, chit.body_len);
+            resp->total_len = chit.body_len;
+            resp->has_body = true;
+            goto emit;
+        }
+    }
+
+    /* Static file from disk */
     char fs[SYZYGY_PATH_MAX];
     struct stat st; bool isdir = false;
     int fd = safe_open_path(g_cfg.www_dir, req->path, req->path_len,
@@ -554,31 +655,88 @@ int serve_request_on_conn(conn_t *c)
             close(fd);
             response_error(resp, HTTP_403, "forbidden");
         } else {
-            char ckey[SYZYGY_MAX_URI + 64];
-            bool dogz = g_cfg.gzip && client_accepts_gzip(req->accept_encoding) &&
-                        st.st_size > SYZYGY_GZIP_MIN;
-            cache_make_key(ckey, sizeof ckey, http_method_str(req->method),
-                           req->path, dogz ? "gzip" : "");
-            const cache_entry_t *ce = g_cfg.enable_cache ? cache_get(&g_cache, ckey) : NULL;
-            if (ce) {
-                close(fd);
-                if (g_metrics) g_metrics->cache_hits++;
-                response_set_status(resp, (http_status_t)ce->status);
-                response_set_content_type(resp, ce->content_type);
-                response_set_etag(resp, ce->etag);
-                resp->gzipped = ce->gzipped;
-                resp->has_body = true;
-                resp->total_len = ce->body_len;
-                if (!resp->head_only) response_add_buf(resp, ce->body, ce->body_len);
-                goto emit;
-            }
-            if (g_metrics) g_metrics->cache_misses++;
-            if (response_serve_file(resp, fd, fs, &st, false, req) < 0) return -1;
-            if (g_cfg.enable_cache && resp->status == HTTP_200 && !resp->head_only
-                && resp->tail && resp->tail->kind == SLICE_BUF) {
-                cache_put(&g_cache, ckey, resp->status, resp->content_type, resp->etag,
-                          false, resp->tail->base, resp->tail->len,
-                          SYZYGY_CACHE_TTL_SEC);
+            if (g_cfg.enable_cache && !req->has_range && g_metrics)
+                atomic_fetch_add_explicit(&g_metrics->cache_misses, 1, memory_order_relaxed);
+
+            cache_policy_t disk_pol;
+            cache_read_disk_policy(g_cfg.www_dir, req->path, req->path_len,
+                                   fs, &disk_pol);
+            if (disk_pol.has_header && disk_pol.header_val[0])
+                response_set_cache_control(resp, disk_pol.header_val);
+
+            bool dogz = g_cfg.gzip && !req->has_range &&
+                        client_accepts_gzip(req->accept_encoding) &&
+                        st.st_size > SYZYGY_GZIP_MIN &&
+                        (size_t)st.st_size <= SYZYGY_CACHE_MAX_BODY;
+
+            bool can_cache = g_cfg.enable_cache && !req->has_range &&
+                             !req_no_store &&
+                             (size_t)st.st_size <= SYZYGY_CACHE_MAX_BODY &&
+                             !disk_pol.no_store && !disk_pol.is_private &&
+                             !disk_pol.no_cache &&
+                             !(disk_pol.has_max_age && disk_pol.max_age_sec == 0);
+            uint32_t ttl_sec = disk_pol.has_max_age
+                ? disk_pol.max_age_sec
+                : (g_cfg.cache_default_ttl_sec ? g_cfg.cache_default_ttl_sec : SYZYGY_CACHE_TTL_SEC);
+
+            if ((can_cache || dogz) && !req->has_range &&
+                (size_t)st.st_size <= SYZYGY_CACHE_MAX_BODY) {
+                char etag[64];
+                etag_for(&st, etag, sizeof etag);
+                response_set_etag(resp, etag);
+                if (req->has_if_none_match && etag_match(req->if_none_match, etag)) {
+                    close(fd);
+                    response_set_status(resp, HTTP_304);
+                    resp->has_body = false;
+                    resp->total_len = 0;
+                    goto emit;
+                }
+
+                size_t raw_len = (size_t)st.st_size;
+                uint8_t *raw = arena_alloc(&c->arena, raw_len ? raw_len : 1);
+                ssize_t rd = (raw && raw_len > 0) ? pread(fd, raw, raw_len, 0) : 0;
+                if (raw && (raw_len == 0 || (size_t)rd == raw_len)) {
+                    close(fd);
+                    const char *ct = content_type_for(fs, strlen(fs));
+                    response_set_content_type(resp, ct);
+                    response_set_status(resp, HTTP_200);
+
+                    const uint8_t *out_buf = raw;
+                    size_t out_len = raw_len;
+                    bool is_gz = false;
+                    if (dogz && raw_len > 0) {
+                        uint8_t *gz = NULL;
+                        size_t gzlen = 0;
+                        if (gzip_compress(raw, raw_len, &gz, &gzlen) == 0 && gz) {
+                            uint8_t *agz = arena_alloc(&c->arena, gzlen ? gzlen : 1);
+                            if (agz) {
+                                memcpy(agz, gz, gzlen);
+                                out_buf = agz;
+                                out_len = gzlen;
+                                is_gz = true;
+                            }
+                            free(gz);
+                        }
+                    }
+                    resp->gzipped = is_gz;
+                    if (!resp->head_only && out_len > 0)
+                        response_add_buf(resp, out_buf, out_len);
+                    resp->total_len = out_len;
+                    resp->has_body = true;
+
+                    if (can_cache && ttl_sec > 0) {
+                        char ckey[SYZYGY_MAX_URI + 64];
+                        cache_make_key(ckey, sizeof ckey, "GET",
+                                       req_path_z, is_gz ? "gzip" : "");
+                        cache_put_ex(&g_cache, ckey, HTTP_200, ct, etag,
+                                     disk_pol.has_header ? disk_pol.header_val : NULL,
+                                     is_gz, out_buf, out_len, ttl_sec);
+                    }
+                } else {
+                    if (response_serve_file(resp, fd, fs, &st, false, req) < 0) return -1;
+                }
+            } else {
+                if (response_serve_file(resp, fd, fs, &st, false, req) < 0) return -1;
             }
         }
     } else {
@@ -624,8 +782,8 @@ void conn_on_readable(conn_t *c)
         c->state = CONN_H2;
         for (;;) {
             int rc = conn_recv(c);
-            if (rc == SYZYGY_RC_AGAIN || rc == SYZYGY_EOF) break;
-            if (rc == SYZYGY_ERR) { c->want_close = true; return; }
+            if (rc == SYZYGY_RC_AGAIN) break;
+            if (rc == SYZYGY_EOF || rc == SYZYGY_ERR) { c->want_close = true; return; }
             size_t n = c->rbuf_len - c->rbuf_parsed;
             if (n == 0) break;
             if (h2_feed(c, c->rbuf + c->rbuf_parsed, n) < 0) {
@@ -832,6 +990,7 @@ void conn_on_readable(conn_t *c)
             c->rbuf_len -= consumed;
             arena_reset(&c->arena);
             http_request_reset(&c->req);
+            memset(c->mod_local, 0, sizeof c->mod_local);
             c->req_parsed = false;
             c->req_consumed = 0;
             c->req_mod_done = false;

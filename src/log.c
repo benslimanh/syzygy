@@ -38,21 +38,22 @@
 #include <syslog.h>
 #include <fcntl.h>
 
-static int          g_log_fd = 2;
+static atomic_int   g_log_fd;
 static bool         g_log_fd_owned = false;   /* opened via log_set_file */
 static ringbuf_t   *g_log_ring;
 static atomic_bool  g_log_json;
 static atomic_bool  g_log_use_syslog;
-static volatile bool g_log_stop;
+static atomic_bool  g_log_stop;
 static char         g_log_path[SYZYGY_PATH_MAX];
 
 void log_set_json(bool on) { atomic_store(&g_log_json, on); }
 
 __attribute__((constructor)) static void _log_init(void)
 {
+    atomic_init(&g_log_fd, 2);
     atomic_init(&g_log_json, false);
     atomic_init(&g_log_use_syslog, false);
-    g_log_fd = 2;
+    atomic_init(&g_log_stop, false);
     g_log_fd_owned = false;
     g_log_path[0] = '\0';
 }
@@ -60,8 +61,9 @@ __attribute__((constructor)) static void _log_init(void)
 void log_init_async(int fd, ringbuf_t *shared_ring)
 {
     if (fd >= 0) {
-        if (g_log_fd_owned && g_log_fd > 2) close(g_log_fd);
-        g_log_fd = fd;
+        int old_fd = atomic_load_explicit(&g_log_fd, memory_order_relaxed);
+        atomic_store_explicit(&g_log_fd, fd, memory_order_release);
+        if (g_log_fd_owned && old_fd > 2) close(old_fd);
         g_log_fd_owned = false;
     }
     g_log_ring = shared_ring;
@@ -86,8 +88,8 @@ void log_set_file(const char *path)
             path = NULL;
         }
     }
-    if (g_log_fd_owned && g_log_fd > 2) close(g_log_fd);
-    g_log_fd = nfd;
+    int old_fd = atomic_exchange_explicit(&g_log_fd, nfd, memory_order_acq_rel);
+    if (g_log_fd_owned && old_fd > 2) close(old_fd);
     g_log_fd_owned = (nfd > 2);
     if (path) {
         size_t L = strlen(path);
@@ -100,12 +102,13 @@ void log_set_file(const char *path)
 
 void log_shutdown(void)
 {
-    g_log_stop = true;
+    atomic_store_explicit(&g_log_stop, true, memory_order_release);
     if (atomic_load_explicit(&g_log_use_syslog, memory_order_relaxed)) {
         closelog();
     }
-    if (g_log_fd_owned && g_log_fd > 2) {
-        close(g_log_fd); g_log_fd = 2; g_log_fd_owned = false;
+    int old_fd = atomic_exchange_explicit(&g_log_fd, 2, memory_order_acq_rel);
+    if (g_log_fd_owned && old_fd > 2) {
+        close(old_fd); g_log_fd_owned = false;
     }
 }
 
@@ -128,8 +131,9 @@ static void write_backend(int level, const char *buf, size_t len)
     }
     /* Also write to fd (stderr or log file). If syslog is the only
      * desired backend users can close/redirect stderr in systemd. */
-    if (g_log_fd >= 0) {
-        (void)!write(g_log_fd, buf, len);
+    int fd = atomic_load_explicit(&g_log_fd, memory_order_acquire);
+    if (fd >= 0) {
+        (void)!write(fd, buf, len);
     }
 }
 
@@ -141,7 +145,7 @@ static void enqueue_line(int level, const char *buf, size_t len)
     }
     size_t n = ringbuf_write(g_log_ring, buf, len);
     if (n < len) {
-        if (g_metrics) g_metrics->log_drops++;
+        if (g_metrics) atomic_fetch_add_explicit(&g_metrics->log_drops, 1, memory_order_relaxed);
         write_backend(level, buf, len); /* fallback direct */
     }
 }
