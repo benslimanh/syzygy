@@ -266,50 +266,51 @@ static int H_remove_header(syzygy_req_t *r, const char *n) { (void)r;(void)n; re
 static syzygy_resp_t *H_resp_begin(syzygy_req_t *r, int code) {
     conn_t *c = (conn_t*)r;
     http_response_t *hr = &c->resp;
-    /* Idempotent: if resp is already initialised (head != NULL), just set
-     * the status. Modules may call resp_begin multiple times; the last
-     * status wins, but slices accumulate. Core response_init is only
-     * called once. */
-    if (!hr->head) {
+    if (!hr->arena || hr->status == 0) {
         response_init(hr, &c->arena, c->req.method == HTTP_M_HEAD,
-                      c->req.version == HTTP_VER_11 && !c->req.connection_close);
+                      c->req.version == HTTP_VER_11 && !c->req.connection_close && !g_drain);
     }
-    response_set_status(hr, code);
+    response_set_status(hr, (http_status_t)code);
     return (syzygy_resp_t*)hr;
 }
 static void H_resp_set_status(syzygy_resp_t *rs, int code) {
     if (!rs) return;
-    response_set_status((http_response_t*)rs, code);
+    response_set_status((http_response_t*)rs, (http_status_t)code);
 }
 static syzygy_resp_t *resp_default(syzygy_resp_t *rs, syzygy_req_t *r) {
     return rs ? rs : H_resp_begin(r, 200);
 }
 static void H_resp_set_header(syzygy_resp_t *rs, const char *n, const char *v)
 {
-    if (!rs) return;
+    if (!rs || !n || !v) return;
     http_response_t *hr = (http_response_t*)rs;
-    if (!strcasecmp(n, "content-type")) response_set_content_type(hr, v);
-    else if (!strcasecmp(n, "etag"))    response_set_etag(hr, v);
-    else {
-        size_t need = strlen(n) + strlen(v) + 8;
-        char *b = arena_alloc(hr->arena, need);
-        if (!b) return;
-        int bl = snprintf(b, need, "%s: %s\r\n", n, v);
-        slice_t *sl = arena_alloc(hr->arena, sizeof *sl);
-        if (!sl) return;
-        sl->kind = SLICE_BUF; sl->base = b; sl->len = (size_t)bl;
-        sl->next = hr->head; hr->head = sl; if (!hr->tail) hr->tail = sl;
-    }
+    if (!strcasecmp(n, "content-type"))       response_set_content_type(hr, v);
+    else if (!strcasecmp(n, "etag"))          response_set_etag(hr, v);
+    else if (!strcasecmp(n, "cache-control")) response_set_cache_control(hr, v);
+    else if (!strcasecmp(n, "set-cookie"))    response_set_cookie(hr, v);
+    else                                      response_add_header(hr, n, v);
 }
 static void H_resp_send(syzygy_resp_t *rs, const void *buf, size_t len)
 {
-    if (!rs) return;
-    response_add_buf((http_response_t*)rs, buf, len);
-    ((http_response_t*)rs)->has_body = true;
+    if (!rs || (!buf && len > 0)) return;
+    http_response_t *hr = (http_response_t*)rs;
+    if (!hr->arena) return;
+    if (!hr->head_only && len > 0) {
+        uint8_t *copy = arena_alloc(hr->arena, len);
+        if (!copy) return;
+        memcpy(copy, buf, len);
+        bool prev = hr->has_body;
+        hr->has_body = false;
+        response_add_buf(hr, copy, len);
+        hr->has_body = prev || true;
+    } else {
+        hr->has_body = true;
+    }
+    hr->total_len += len;
 }
 static void H_resp_send_str(syzygy_resp_t *rs, const char *s)
 {
-    if (!rs) return;
+    if (!rs || !s) return;
     H_resp_send(rs, s, strlen(s));
 }
 
@@ -319,10 +320,18 @@ static char *H_mem_strdup(syzygy_req_t *r, const char *s)
 
 static void H_resume(syzygy_req_t *r, void *tag) { (void)r; (void)tag; /* re-armed via epoll */ }
 static uint64_t H_now_ns(void)
-{ struct timespec ts; clock_gettime(CLOCK_REALTIME,&ts); return (uint64_t)ts.tv_sec*1000000000ULL + ts.tv_nsec; }
+{ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return (uint64_t)ts.tv_sec*1000000000ULL + (uint64_t)ts.tv_nsec; }
 
-static void H_local_set(syzygy_req_t *r, uint32_t mid, void *p) { (void)r;(void)mid;(void)p; }
-static void *H_local_get(syzygy_req_t *r, uint32_t mid) { (void)r;(void)mid; return NULL; }
+static void H_local_set(syzygy_req_t *r, uint32_t mid, void *p)
+{
+    if (!r || mid >= 16) return;
+    ((conn_t*)r)->mod_local[mid] = p;
+}
+static void *H_local_get(syzygy_req_t *r, uint32_t mid)
+{
+    if (!r || mid >= 16) return NULL;
+    return ((conn_t*)r)->mod_local[mid];
+}
 
 /* Forward decl for async http_call trampoline */
 static void http_call_trampoline(conn_t *c, int status,
@@ -489,7 +498,14 @@ int modapi_load(syzygy_modlist_t **ml, const char *path, const char *cfg, size_t
         free(ctx); free(e); dlclose(h); return -1;
     }
     e->ctx = ctx;
-    e->next = (*ml)->head; (*ml)->head = e;
+    e->next = NULL;
+    if (!(*ml)->head) {
+        (*ml)->head = e;
+    } else {
+        syzygy_module_entry_t *tail = (*ml)->head;
+        while (tail->next) tail = tail->next;
+        tail->next = e;
+    }
     syzygy_log(LOG_INFO, "modapi: loaded %s (id=%u, abi=v1)", vt->name, e->id);
     return 0;
 }
