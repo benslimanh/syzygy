@@ -28,6 +28,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "common.h"
+#include "parser.h"
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {

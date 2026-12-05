@@ -2,9 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main, syzops, review]
   pull_request:
-    branches: [main, syzops]
   workflow_dispatch:
   workflow_call:
 
@@ -46,7 +44,7 @@ jobs:
           .venv/bin/pip install -r tests/requirements.lock
       - name: Build locked TLS and application
         run: bash scripts/ci/build.sh
-      - name: Unit, protocol, module, and security tests
+      - name: Unit, compat, regression, module, and security tests
         run: bash scripts/ci/test.sh
       - name: Retain test evidence
         if: always()
@@ -58,8 +56,9 @@ jobs:
           retention-days: 14
 
   sanitizers:
+    name: ASan/UBSan Soak & OSS-Fuzz
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -72,7 +71,7 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install -r tests/requirements.lock
       - run: bash scripts/ci/build.sh && make certs
-      - name: Bounded ASan/UBSan fuzzing and fault-injection soak
+      - name: Bounded ASan/UBSan fuzzing, OSS-Fuzz build, and fault-injection soak
         run: bash scripts/ci/sanitizers.sh
       - name: Retain sanitizer logs and crash inputs
         if: always()
@@ -83,6 +82,26 @@ jobs:
             reports/fuzz-artifacts/
             /tmp/syzygy-soak/
           if-no-files-found: warn
+
+  tsan:
+    name: ThreadSanitizer (TSAN)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang pkg-config curl \
+            libnghttp2-dev libssl-dev zlib1g-dev
+      - name: Build vendored TLS and run TSAN concurrency & live smoke suite
+        run: |
+          bash scripts/ci/build.sh
+          make certs
+          make tsan
 
   reproducibility:
     runs-on: ubuntu-24.04

@@ -2,6 +2,7 @@
 # Build artifacts
 
 /syzygy
+/syzygy-tsan
 
 *.o
 
@@ -10,8 +11,10 @@
 *.so
 
 tests/parser_test
+tests/tsan_test
 
 fuzz/parser_fuzz
+fuzz/http_fuzz
 
 mbedtls/build/
 

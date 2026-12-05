@@ -42,10 +42,33 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <sys/stat.h>
+#include <unistd.h>
+#include <fcntl.h>
+
 #include "common.h"
 #include "parser.h"
 
-#define ROOT "tests/compat/fixtures"
+static const char *g_fuzz_root = "tests/compat/fixtures";
+
+int LLVMFuzzerInitialize(int *argc, char ***argv);
+int LLVMFuzzerInitialize(int *argc, char ***argv)
+{
+    (void)argc; (void)argv;
+    struct stat st;
+    if (stat(g_fuzz_root, &st) == 0 && S_ISDIR(st.st_mode))
+        return 0;
+    const char *tmp = "/tmp/syzygy_fuzz_www";
+    (void)mkdir(tmp, 0700);
+    int fd = open("/tmp/syzygy_fuzz_www/index.html",
+                  O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        (void)!write(fd, "<h1>fuzz</h1>\n", 14);
+        close(fd);
+    }
+    g_fuzz_root = tmp;
+    return 0;
+}
 
 static void drive_chunked(http_request_t *req, const uint8_t *p, size_t n)
 {
@@ -78,7 +101,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         char out[SYZYGY_PATH_MAX];
         struct stat st;
         bool isdir = false;
-        safe_resolve_path(ROOT, (const char *)body, blen, out, sizeof out, &st, &isdir);
+        safe_resolve_path(g_fuzz_root, (const char *)body, blen, out, sizeof out, &st, &isdir);
         return 0;
     }
 
@@ -91,7 +114,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             char out[SYZYGY_PATH_MAX];
             struct stat st;
             bool isdir = false;
-            safe_resolve_path(ROOT, req.path, req.path_len, out, sizeof out, &st, &isdir);
+            safe_resolve_path(g_fuzz_root, req.path, req.path_len, out, sizeof out, &st, &isdir);
         }
     }
     http_request_reset(&req);

@@ -56,16 +56,32 @@ rm -f "$OUT"/crash-* "$OUT"/leak-* "$OUT"/timeout-* "$OUT"/oom-* 2>/dev/null
 rm -rf /tmp/syzygy-fuzz && mkdir -p /tmp/syzygy-fuzz
 
 BIN=/tmp/syzygy-fuzz/http_fuzz
-CFLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined \
-        -fprofile-instr-generate -fcoverage-mapping \
-        -Iinclude -I./mbedtls/include -D_GNU_SOURCE"
+PBIN=/tmp/syzygy-fuzz/parser_fuzz
+CFLAGS=(
+    -O1 -g -fno-omit-frame-pointer "-fsanitize=fuzzer,address,undefined"
+    -fprofile-instr-generate -fcoverage-mapping
+    -Iinclude -isystem ./mbedtls/include -D_GNU_SOURCE
+)
 
-echo "==> building fuzz target"
-clang $CFLAGS -o "$BIN" fuzz/http_fuzz.c src/parser.c src/path.c -lz || exit 2
+echo "==> building fuzz targets (parser_fuzz + http_fuzz)"
+clang "${CFLAGS[@]}" -o "$PBIN" fuzz/parser_fuzz.c src/parser.c -lz || exit 2
+clang "${CFLAGS[@]}" -o "$BIN"  fuzz/http_fuzz.c src/parser.c src/path.c -lz || exit 2
 
-echo "==> campaign: ${SECONDS_RUN}s, ${WORKERS} workers, corpus=$CORPUS"
+HALF_SEC=$(( SECONDS_RUN / 2 ))
+if [[ "$HALF_SEC" -lt 1 ]]; then
+    HALF_SEC=1
+fi
+
+echo "==> campaign (parser_fuzz): ${HALF_SEC}s, ${WORKERS} workers, corpus=$CORPUS"
+export LLVM_PROFILE_FILE=/tmp/syzygy-fuzz/pprof_%p.profraw
+"$PBIN" -dict=fuzz/http.dict -max_total_time="$HALF_SEC" -workers="$WORKERS" -jobs="$WORKERS" \
+        -max_len=8192 -timeout=10 -rss_limit_mb=1024 \
+        -artifact_prefix="$OUT/parser-" -print_final_stats=1 "$CORPUS" \
+        2>&1 | grep -E 'DONE|stat::number_of_executed_units|stat::average_exec_per_sec|ERROR|SUMMARY|AddressSanitizer' || true
+
+echo "==> campaign (http_fuzz): ${HALF_SEC}s, ${WORKERS} workers, corpus=$CORPUS"
 export LLVM_PROFILE_FILE=/tmp/syzygy-fuzz/prof_%p.profraw
-"$BIN" -max_total_time="$SECONDS_RUN" -workers="$WORKERS" -jobs="$WORKERS" \
+"$BIN" -dict=fuzz/http.dict -max_total_time="$HALF_SEC" -workers="$WORKERS" -jobs="$WORKERS" \
        -max_len=8192 -timeout=10 -rss_limit_mb=1024 \
        -artifact_prefix="$OUT/" -print_final_stats=1 "$CORPUS" \
        2>&1 | grep -E 'DONE|stat::number_of_executed_units|stat::average_exec_per_sec|ERROR|SUMMARY|AddressSanitizer' || true

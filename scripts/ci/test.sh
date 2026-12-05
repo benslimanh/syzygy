@@ -10,5 +10,6 @@ make test mod certs
 "$python" tests/regression/track1.py --out "$PWD/reports/track1.json"
 "$python" tests/regression/path_confinement.py
 "$python" tests/regression/module_protocol.py
+"$python" tests/regression/new_features.py
 bash tests/security_fixes.sh
 bash scripts/ci/hardening.sh syzygy

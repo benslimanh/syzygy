@@ -1,0 +1,15 @@
+homepage: "https://github.com/benslimanh/syzygy"
+language: c
+primary_contact: "security@syzygy.invalid"
+main_repo: "https://github.com/benslimanh/syzygy.git"
+fuzzing_engines:
+  - libfuzzer
+  - afl
+  - honggfuzz
+sanitizers:
+  - address
+  - undefined
+  - memory
+architectures:
+  - x86_64
+  - aarch64
